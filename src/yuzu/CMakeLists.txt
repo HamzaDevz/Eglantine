@@ -263,6 +263,7 @@ add_executable(yuzu
     game/home_background.h game/home_background.cpp
     game/home_customize_panel.h game/home_customize_panel.cpp
     game/home_side_panel.h game/home_side_panel.cpp
+    game/menu_icons.h game/menu_icons.cpp
     game/game_details_panel.h game/game_details_panel.cpp
     game/game_details_info.h
     game/add_on_list.h game/add_on_list.cpp
@@ -316,7 +317,11 @@ if (CXX_CLANG)
 endif()
 
 file(GLOB_RECURSE ICONS ${PROJECT_SOURCE_DIR}/dist/icons/*)
-file(GLOB_RECURSE THEMES ${PROJECT_SOURCE_DIR}/dist/qt_themes/*)
+set(THEMES
+    ${PROJECT_SOURCE_DIR}/dist/qt_themes/colorful/style.qrc
+    ${PROJECT_SOURCE_DIR}/dist/qt_themes/colorful_dark/style.qrc
+    ${PROJECT_SOURCE_DIR}/dist/qt_themes/default/default.qrc
+)
 
 if (ENABLE_UPDATE_CHECKER)
     target_compile_definitions(yuzu PUBLIC ENABLE_UPDATE_CHECKER)
@@ -551,4 +556,10 @@ endif()
 # Remember that the linker is incredibly stupid.
 target_link_libraries(yuzu PRIVATE OpenSSL::SSL OpenSSL::Crypto SDL3::SDL3)
 
+# NX archive conversion and editing (nx_tools.cpp) runs nxformat in the process, linked statically.
+if (TARGET nxformat::static_nozstd)
+    target_sources(yuzu PRIVATE nx_tools.h nx_tools.cpp)
+    target_link_libraries(yuzu PRIVATE nxformat::static_nozstd)
+    target_compile_definitions(yuzu PRIVATE EGLANTINE_NX_TOOLS)
+endif()
 create_target_directory_groups(yuzu)

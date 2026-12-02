@@ -11,7 +11,6 @@
 
 #include <cstdlib>
 #include <chrono>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <span>
@@ -66,6 +65,11 @@ public:
                                  ComputePassDescriptorQueue& compute_pass_descriptor_queue);
 
     void Finish();
+
+    [[nodiscard]] bool CanFuseAstc(const Image& image) const;
+    [[nodiscard]] bool SupportsAstcFusion() const;
+    [[nodiscard]] bool AstcFusionEnabled() const;
+    void SetAstcFusion(bool enable);
 
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
 
@@ -151,6 +155,7 @@ public:
     void CopyImage(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
 
     void CopyImageMSAA(Image& dst, Image& src, std::span<const VideoCommon::ImageCopy> copies);
+    bool PreserveDepthClear(Image& dst, const Image& src);
 
     bool ShouldReinterpret(Image& dst, Image& src);
 
@@ -165,6 +170,14 @@ public:
     bool CanUploadMSAA() const noexcept {
         return true;
     }
+
+    Tegra::Texture::MsaaMode DepthSampleMode(const Tegra::Engines::Maxwell3D::Regs& regs) const;
+
+    bool CopyPackedDepthStencil(VkImage image, PixelFormat format, VkFormat host_format,
+                                std::span<const VkBuffer> packed_buffers,
+                                std::span<const size_t> offsets,
+                                std::span<const VideoCommon::BufferImageCopy> copies,
+                                bool upload, bool initialized);
 
     void AccelerateImageUpload(Image&, const StagingBufferRef&,
                                std::span<const VideoCommon::SwizzleParameters>,
@@ -274,35 +287,42 @@ public:
 
     std::optional<ASTCDecoderPass> astc_decoder_pass;
     std::optional<BcEncoderPass> bc_encoder_pass;
+    std::optional<AstcBcPass> astc_bc_pass;
+    bool astc_fusion_enabled{};
 
     /// ASTC decoded on the GPU and re-compressed to BC1/BC3 there (accelerate_astc=Gpu with
     /// astc_recompression=Bc1/Bc3): decode into a temporary RGBA8 image, encode, copy.
     void TranscodeAstcToBcn(Image& image, const StagingBufferRef& map,
                             std::span<const VideoCommon::SwizzleParameters> swizzles);
 
-    /// Temporary decode images, reusable once the GPU is past `tick`.
-    struct PendingTranscode {
-        u64 tick;
+    /// The same transcode without the intermediate: astc_bc.comp decodes and encodes in one
+    /// dispatch, writing the BC blocks straight into a buffer (EDEN_NX2_ASTC_FUSED=0 keeps the
+    /// two-pass path, for A/B).
+    void TranscodeAstcToBcnFused(Image& image, const StagingBufferRef& map,
+                                 std::span<const VideoCommon::SwizzleParameters> swizzles);
+
+    /// Temporary RGBA8 decode images reused immediately across transcodes of the same shape
+    /// within the same command buffer (synchronized by COMPUTE -> COMPUTE barriers).
+    struct TranscodeScratch {
+        u64 tick{};
         vk::Image image;
         std::vector<vk::ImageView> views;
         /// Per level and layer (level * layers + layer), for layer-chunked decodes.
         std::vector<vk::ImageView> layer_views;
-        u32 width;
-        u32 height;
-        u32 levels;
-        u32 layers;
-        u32 unused_frames;
+        u32 width{};
+        u32 height{};
+        u32 levels{};
+        u32 layers{};
+        u32 unused_frames{};
+        bool initialized{};
     };
-    std::deque<PendingTranscode> pending_transcodes;
-    /// Decode images the GPU is done with, for the next texture of the same shape.
-    std::vector<PendingTranscode> free_transcodes;
+    std::vector<TranscodeScratch> transcode_scratch;
     /// RGBA8 bytes of a decode image.
-    static u64 TranscodeDecodeBytes(const PendingTranscode& t);
-    /// Moves finished decode images to free_transcodes (within its limit) or destroys them.
-    void RecycleTranscodes();
+    static u64 TranscodeDecodeBytes(const TranscodeScratch& t);
 
     std::optional<BlockLinearUnswizzle3DPass> bl3d_unswizzle_pass;
     std::optional<PlainUnswizzlePass> plain_unswizzle_pass;
+    std::optional<DepthStencilPackPass> depth_stencil_pack_pass;
     VkBuffer DispatchPlainUnswizzle(const VideoCommon::PlainUnswizzleParameters& parameters,
                                    const StagingBufferRef& source);
     const Settings::ResolutionScalingInfo& resolution;
@@ -491,6 +511,8 @@ public:
         return *(this->*current_image);
     }
 
+    [[nodiscard]] VkFormat HostFormat() const;
+
     [[nodiscard]] VkImageAspectFlags AspectMask() const noexcept {
         return aspect_mask;
     }
@@ -558,12 +580,23 @@ public:
 
     bool ScaleDown(bool ignore = false);
 
+    void RecordDepthClear(VkExtent2D extent, VkClearDepthStencilValue value) {
+        last_depth_clear = {modification_tick, extent, value};
+    }
+
     u64 allocation_tick;
 
     friend class BlockLinearUnswizzle3DPass;
     friend class TextureCacheRuntime;
 
 private:
+    struct DepthClear {
+        u64 tick{};
+        VkExtent2D extent{};
+        VkClearDepthStencilValue value{};
+    };
+    DepthClear last_depth_clear;
+
     bool BlitScaleHelper(bool scale_up);
 
     bool NeedsScaleHelper() const;

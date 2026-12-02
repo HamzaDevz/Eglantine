@@ -43,6 +43,11 @@ if (NOT TARGET enet::enet)
     add_library(enet::enet ALIAS enet)
 endif()
 
+# nxformat reader, header-only
+add_library(nxformat_reader INTERFACE)
+target_include_directories(nxformat_reader SYSTEM INTERFACE ./nxformat)
+target_compile_features(nxformat_reader INTERFACE cxx_std_17)
+
 # stb
 add_library(stb stb/stb_dxt.cpp)
 target_include_directories(stb PUBLIC ./stb)
@@ -96,20 +101,6 @@ AddDependentPackages(vulkan-headers vulkan-utility-libraries)
 
 # frozen
 AddJsonPackage(frozen)
-
-# DiscordRPC
-if (USE_DISCORD_PRESENCE)
-    if (ARCHITECTURE_arm64)
-        add_compile_definitions(RAPIDJSON_ENDIAN=RAPIDJSON_LITTLEENDIAN)
-    endif()
-
-    AddJsonPackage(discord-rpc)
-
-    if (DiscordRPC_ADDED)
-        target_include_directories(discord-rpc INTERFACE ${DiscordRPC_SOURCE_DIR}/include)
-        add_library(DiscordRPC::discord-rpc ALIAS discord-rpc)
-    endif()
-endif()
 
 # SimpleIni
 AddJsonPackage(simpleini)

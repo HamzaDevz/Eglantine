@@ -39,7 +39,7 @@ struct NupSpillFile {
 
 /// LRU over decompressed zstd extents, shared by the files of one container.
 struct NupDecompressCache {
-    static constexpr std::size_t DefaultCap = 512 * 1024 * 1024;
+    static constexpr std::size_t DefaultCap = 128 * 1024 * 1024;
 
     using Entry = std::pair<std::size_t, std::vector<u8>>;
 
@@ -114,6 +114,8 @@ public:
         u32 version{};
         PackageKind kind{};
         bool standalone_update{};
+        /// The program to start in a container holding several programs (SPEC §3.1.2).
+        bool launch_program{};
         u32 root_dir{};
         u32 exefs_dir{};
         u32 romfs_dir{};
@@ -133,6 +135,12 @@ public:
 
     /// Quick magic check without a full parse.
     static bool IsNupFile(const VirtualFile& file);
+
+    /// Deletes spill files in `dir` whose owning process ended (and old-format ones over an
+    /// hour old). Runs once per process for the default spill directory.
+    static void RemoveLeftoverSpills(const std::filesystem::path& dir);
+    /// The process ID spill file names start with.
+    static u64 CurrentProcessIdForSpills();
 
     /// Recursively merges overlay into a copy of base; overlay paths win.
     static VirtualDir MergeShadowDirs(const VirtualDir& base, const VirtualDir& overlay);
@@ -154,9 +162,20 @@ public:
 
     std::optional<std::size_t> FindPackage(PackageKind kind,
                                            std::optional<u64> title_id = std::nullopt) const;
-    std::optional<std::size_t> FindBasePackage() const;
-    /// Highest version among Update packages, if any.
-    std::optional<std::size_t> FindBestUpdatePackage() const;
+    /// The programs of the application in this container, by program ID: every base package,
+    /// and the standalone updates of programs without one. One entry for single-program dumps.
+    std::vector<u64> GetProgramIds() const;
+    /// The program to start: the one marked launch_program, else the requested program index,
+    /// else the lowest program index.
+    std::optional<u64> FindLaunchProgram(std::size_t program_index = 0) const;
+    /// The base package of `program_id` (default: the launch program).
+    std::optional<std::size_t> FindBasePackage(std::optional<u64> program_id = std::nullopt) const;
+    /// Highest version among the Update packages of `program_id` (default: the launch program).
+    /// A single-program container applies every update, as v1 readers did.
+    std::optional<std::size_t> FindBestUpdatePackage(
+        std::optional<u64> program_id = std::nullopt) const;
+    /// The RomFS tree `program_id` sees: its base with its newest update overlaid.
+    VirtualDir GetProgramRomFSDir(u64 program_id);
 
     /// Opens a member file by node index; raw extents are zero-copy views into
     /// the container, zstd extents are lazily decompressed, cached in memory
@@ -173,11 +192,12 @@ public:
         u32 version{};
     };
 
-    /// Add-on packages belonging to this application, newest per DLC title, without mounting.
-    [[nodiscard]] std::vector<AddonPackage> GetAddonPackages(u64 program_id) const;
+    /// Newest add-on packages for the application, preferring its ID over the alternate's.
+    [[nodiscard]] std::vector<AddonPackage> GetAddonPackages(u64 program_id,
+                                                           u64 alternate_id = 0) const;
 
-    /// Newest usable add-on RomFS per title belonging to this application.
-    std::vector<std::pair<u64, VirtualFile>> GetAddonRomFS(u64 program_id);
+    /// Newest usable add-on RomFS per title, including both IDs when an alternate is supplied.
+    std::vector<std::pair<u64, VirtualFile>> GetAddonRomFS(u64 program_id, u64 alternate_id = 0);
 
     /// Stream-hashes every member file against its stored SHA-256.
     Loader::ResultStatus VerifyIntegrity(
@@ -206,8 +226,9 @@ private:
     bool Parse();
     bool ParseMeta(PackageInfo& package);
     bool ValidateDirTree() const;
-    /// Package index of the newest usable add-on per DLC title belonging to program_id.
-    [[nodiscard]] std::map<u64, std::size_t> SelectAddonPackages(u64 program_id) const;
+    /// Package index of the newest usable add-on for each matching DLC title.
+    [[nodiscard]] std::map<u64, std::size_t> SelectAddonPackages(u64 program_id,
+                                                                u64 alternate_id) const;
     /// With serve_stand_ins, a .zs member with no zstd header is served from a sound sibling.
     void BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins);
     VirtualFile OpenFileAs(std::size_t file_index, const std::string& name);

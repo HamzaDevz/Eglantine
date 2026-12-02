@@ -501,6 +501,9 @@ if (zstd_ADDED)
     add_library(zstd::libzstd ALIAS libzstd_static)
 endif()
 
+# nxformat (.nx game archives)
+include(NxFormat)
+
 # nlohmann
 AddJsonPackage(nlohmann)
 
@@ -618,10 +621,6 @@ if (NOT YUZU_STATIC_ROOM)
 
     if (NOT ANDROID)
         find_package(SDL3)
-    endif()
-
-    if (USE_DISCORD_PRESENCE)
-        find_package(DiscordRPC)
     endif()
 
     if (ENABLE_CUBEB)

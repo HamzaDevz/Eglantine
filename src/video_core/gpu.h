@@ -131,6 +131,7 @@ class KeplerCompute;
 } // namespace Engines
 
 namespace Control {
+class Scheduler;
 struct ChannelState;
 }
 
@@ -235,6 +236,9 @@ public:
 
     void RendererFrameEndNotify();
 
+    void RecordNx2VideoFrame();
+    [[nodiscard]] bool IsNx2VideoPlaying() const;
+
     void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers,
                           std::vector<Service::Nvidia::NvFence>&& fences);
 
@@ -287,6 +291,10 @@ public:
     void FlushAndInvalidateRegion(DAddr addr, u64 size);
 
 private:
+    friend class Control::Scheduler;
+
+    void ReleaseDispatchedChannel(s32 channel);
+
     struct Impl;
     mutable std::unique_ptr<Impl> impl;
 };

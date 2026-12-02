@@ -40,7 +40,7 @@ enum class StorageId : u8 {
 };
 
 // Embedded NUP add-on content has no NCA; aoc:u lists these entries and Open() serves them.
-void SetLooseAOC(std::vector<std::pair<u64, VirtualFile>> entries);
+void SetLooseAOC(std::vector<std::pair<u64, VirtualFile>> entries, u64 program_id = 0);
 [[nodiscard]] std::vector<u64> GetLooseAOCTitleIDs();
 
 /// File system interface to the RomFS archive
@@ -62,6 +62,8 @@ public:
 private:
     VirtualFile file;
     VirtualFile packed_update_raw;
+    /// RomFS of the container's other programs (multi-program titles), by program ID.
+    std::vector<std::pair<u64, VirtualFile>> program_romfs;
 
     VirtualFile base;
 
