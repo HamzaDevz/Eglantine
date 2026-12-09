@@ -752,9 +752,11 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         descriptor_indexing.shaderStorageBufferArrayNonUniformIndexing = false;
         descriptor_indexing.shaderInputAttachmentArrayNonUniformIndexing = false;
         descriptor_indexing.descriptorBindingUniformBufferUpdateAfterBind = false;
-        // VTX-HLE's bindless texture table is updated while earlier frames may still be in
-        // flight (bindless_table.h); nothing else uses the update-after-bind bits.
-        const bool bindless_table = Settings::ResolveNvnHle().hle;
+        // The bindless texture tables (VTX-HLE's and the emulated path's) are updated while
+        // earlier frames may still be in flight (bindless_table.h); nothing else uses the
+        // update-after-bind bits.
+        const bool bindless_table =
+            Settings::ResolveNvnHle().hle || Settings::EmulatedBindlessTable();
         descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind =
             bindless_table && descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind;
         descriptor_indexing.descriptorBindingStorageImageUpdateAfterBind = false;
@@ -1748,6 +1750,8 @@ void Device::RemoveUnsuitableExtensions() {
     const bool amd_task_on_compute_queue{mesh_driver == VK_DRIVER_ID_MESA_RADV ||
                                          mesh_driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
                                          mesh_driver == VK_DRIVER_ID_AMD_OPEN_SOURCE};
+    const bool intel_mesh_driver{mesh_driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS ||
+                                 mesh_driver == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA};
     const Settings::MeshShaderMode mesh_mode{Settings::values.mesh_shader_mode.GetValue()};
     if (extensions.mesh_shader && mesh_mode == Settings::MeshShaderMode::ComputeFallback) {
         LOG_INFO(Render_Vulkan, "Task/mesh shaders set to the compute fallback: "
@@ -1758,6 +1762,8 @@ void Device::RemoveUnsuitableExtensions() {
         LOG_INFO(Render_Vulkan, "AMD driver: VK_EXT_mesh_shader disabled, task/mesh draws use the "
                                 "compute fallback (set task/mesh shaders to keep it)");
         extensions.mesh_shader = false;
+    } else if (extensions.mesh_shader && intel_mesh_driver) {
+        LOG_INFO(Render_Vulkan, "Intel mesh-capable GPU detected: VK_EXT_mesh_shader enabled");
     }
     RemoveExtensionFeatureIfUnsuitable(extensions.mesh_shader, features.mesh_shader,
                                        VK_EXT_MESH_SHADER_EXTENSION_NAME);
@@ -1777,8 +1783,10 @@ void Device::RemoveUnsuitableExtensions() {
                       (Settings::values.nvn_pipeline_library.GetValue() &&
                        Settings::ResolveNvnHle().hle);
         const auto& gpl_properties = properties.graphics_pipeline_library;
+        const bool intel_win_mesh_gpl_bug =
+            extensions.mesh_shader && mesh_driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
         const bool gpl_usable =
-            features.graphics_pipeline_library.graphicsPipelineLibrary &&
+            !intel_win_mesh_gpl_bug && features.graphics_pipeline_library.graphicsPipelineLibrary &&
             extensions.pipeline_library &&
             gpl_properties.graphicsPipelineLibraryFastLinking &&
             gpl_properties.graphicsPipelineLibraryIndependentInterpolationDecoration &&
@@ -2237,14 +2245,11 @@ void Device::ShutdownGPULogging() {
 
 namespace Vulkan {
 
-bool Device::IsBindlessTableSupported() const {
+bool Device::SupportsBindlessTableOf(u32 images) const {
     const auto& indexing = features.descriptor_indexing;
     const auto& limits = properties.descriptor_indexing;
-    // One set holds a texture array per image type and class plus the sampler array: the update
-    // after bind limits count the whole set and each stage.
-    constexpr u32 images = Shader::BINDLESS_TEXTURE_CAPACITY * Shader::BINDLESS_CLASS_COUNT *
-                           Shader::BINDLESS_TYPE_COUNT;
-    return Settings::ResolveNvnHle().hle && indexing.shaderSampledImageArrayNonUniformIndexing &&
+    // The update after bind limits count the table's set and each stage.
+    return indexing.shaderSampledImageArrayNonUniformIndexing &&
            indexing.descriptorBindingPartiallyBound &&
            indexing.descriptorBindingSampledImageUpdateAfterBind &&
            indexing.descriptorBindingUpdateUnusedWhilePending &&
@@ -2255,6 +2260,21 @@ bool Device::IsBindlessTableSupported() const {
                Shader::BINDLESS_SAMPLER_CAPACITY &&
            limits.maxDescriptorSetUpdateAfterBindSamplers >= Shader::BINDLESS_SAMPLER_CAPACITY &&
            limits.maxPerStageUpdateAfterBindResources >= images + Shader::BINDLESS_SAMPLER_CAPACITY;
+}
+
+bool Device::IsBindlessTableSupported() const {
+    // One set holds a texture array per image type and class plus the sampler array.
+    constexpr u32 images = Shader::BINDLESS_TEXTURE_CAPACITY * Shader::BINDLESS_CLASS_COUNT *
+                           Shader::BINDLESS_TYPE_COUNT;
+    return Settings::ResolveNvnHle().hle && SupportsBindlessTableOf(images);
+}
+
+bool Device::IsEmulatedBindlessTableSupported() const {
+    // Only the depth arrays of the emulated table's types, plus room for the descriptors set 0
+    // binds in the same stage (the per-stage limits count every set of the layout).
+    constexpr u32 images =
+        Shader::BINDLESS_TEXTURE_CAPACITY * EMULATED_BINDLESS_TABLE_ARRAYS + 1024;
+    return Settings::EmulatedBindlessTable() && SupportsBindlessTableOf(images);
 }
 
 } // namespace Vulkan
