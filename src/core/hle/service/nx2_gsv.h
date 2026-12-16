@@ -86,9 +86,10 @@
 #include "core/hle/service/nvdrv/nvdrv_interface.h"
 #include "core/hle/service/nx2_stub_interface.h"
 #include "core/hle/service/nx2_movie_pacing.h"
+#include "core/hle/service/nx2_video_input_queue.h"
 #include "core/hle/service/nx2_native_image_directory.h"
 #include "core/hle/service/nx2_native_pool.h"
-#include "core/hle/service/nx2_frame_interval.h"
+#include "core/hle/service/nx2_frame_interval_driver.h"
 #include "core/hle/service/nx2_oot_time.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/hle/service/server_manager.h"
@@ -1908,12 +1909,16 @@ private:
         // the frame rendered with the next one's (one-frame white or overexposed flashes).
         // Splatoon Raiders also reuses its acquire packets while suspended GPU channels can
         // still read them.
-        // Debug knob 1 (debug_knobs) inverts EDEN_NX2_FRAMES_AHEAD=1 while the game runs.
-        const bool ahead_start = frames_ahead_setting == 1;
+        // Waiting for the current frame serialises CPU and GPU work in Xenoblade Chronicles 2.
+        const u64 app_program_id = system.GetApplicationProcessProgramID();
+        // Debug knob 1 (debug_knobs) inverts the frame-ahead choice while the game runs.
+        const bool ahead_start =
+            frames_ahead_setting == 1 ||
+            (frames_ahead_setting == -1 &&
+             app_program_id == Common::GameIds::XenobladeChronicles2ProgramId);
         int frames_ahead = Settings::GetDebugKnobAt(1) != ahead_start
                                ? 1
                                : (ahead_start ? -1 : frames_ahead_setting);
-        const u64 app_program_id = system.GetApplicationProcessProgramID();
         if (frames_ahead == -1 && (app_program_id == Common::GameIds::DonkeyKongBananzaProgramId ||
                                    app_program_id == Common::GameIds::OcarinaOfTimeProgramId ||
                                    app_program_id == Settings::SplatoonRaidersProgramId)) {
@@ -1994,7 +1999,7 @@ private:
                 system.ApplicationMemory().Write32(
                     address, std::bit_cast<u32>(m_oot_frame_delta.Update(entered)));
             }
-            UpdateFrameInterval(*process, entered);
+            m_frame_interval_driver.Update(system.ApplicationMemory(), *process, entered);
         }
         // Where each frame's time goes on the present thread, averaged per 600 presents: the
         // game is blocked here while Eden's GPU thread catches up (fence) and composites.
@@ -2156,72 +2161,7 @@ private:
     std::chrono::nanoseconds m_next_core_vblank{};
     u32 m_swap_word{};
     Nx2OotTime::FrameDelta m_oot_frame_delta;
-    Nx2FrameInterval::Controller m_frame_interval;
-    std::optional<u32> m_game_frame_interval; ///< The game's value while Eden owns the interval
-    u32 m_frame_interval_presents{};
-    u32 m_frame_interval_at_two{};
-    u32 m_frame_interval_probes{};
-    bool m_frame_interval_locked{};
-
-    /// Hyrule Warriors with hyrule_dynamic_fps: 30 fps (the split-screen interval) while 60 can't
-    /// be held, so slowdowns don't slow the game down; with hyrule_30fps: always 30 fps. Hands the
-    /// game's own value back when both are off.
-    void UpdateFrameInterval(const Kernel::KProcess& process,
-                             std::chrono::steady_clock::time_point now) {
-        const u64 address = process.GetFrameIntervalAddress();
-        if (address == 0) {
-            return;
-        }
-        auto& memory = system.ApplicationMemory();
-        const u64 source = process.GetFrameIntervalSourceAddress();
-        const bool locked = Settings::values.hyrule_30fps.GetValue();
-        if (!locked && !Settings::values.hyrule_dynamic_fps.GetValue()) {
-            if (m_game_frame_interval) {
-                memory.Write32(source, *m_game_frame_interval);
-                memory.Write32(address, *m_game_frame_interval);
-                m_game_frame_interval.reset();
-                m_frame_interval = {};
-            }
-            m_frame_interval_locked = false;
-            return;
-        }
-        if (!m_game_frame_interval) {
-            m_game_frame_interval = memory.Read32(source);
-        }
-        if (locked) {
-            if (!std::exchange(m_frame_interval_locked, true)) {
-                LOG_INFO(Service, "Hyrule Warriors: 30 FPS mode");
-                m_frame_interval = {};
-            }
-            if (memory.Read32(address) != 2 || memory.Read32(source) != 2) {
-                memory.Write32(source, 2);
-                memory.Write32(address, 2);
-            }
-            return;
-        }
-        m_frame_interval_locked = false;
-        const u32 speed = Settings::values.use_speed_limit.GetValue() ? Settings::SpeedLimit() : 100;
-        const Nx2FrameInterval::Controller::Duration nominal{1000.0 / 60.0 * 100.0 /
-                                                             (speed == 0 ? 100 : speed)};
-        const u32 previous = m_frame_interval.Interval();
-        const u32 interval = m_frame_interval.Update(now, nominal);
-        if (interval != previous) {
-            LOG_DEBUG(Service, "nx2:vi2 present #{}: Hyrule Warriors frame interval {} -> {}",
-                      m_presents, previous, interval);
-            m_frame_interval_probes += previous == 2 ? 1 : 0;
-        }
-        m_frame_interval_at_two += interval == 2 ? 1 : 0;
-        if (++m_frame_interval_presents == 600) {
-            LOG_INFO(Service, "Hyrule Warriors dynamic FPS: {} of the last 600 presents at 30 fps, "
-                              "{} tries at 60",
-                     m_frame_interval_at_two, m_frame_interval_probes);
-            m_frame_interval_presents = m_frame_interval_at_two = m_frame_interval_probes = 0;
-        }
-        if (memory.Read32(address) != interval || memory.Read32(source) != interval) {
-            memory.Write32(source, interval);
-            memory.Write32(address, interval);
-        }
-    }
+    Nx2FrameInterval::Driver m_frame_interval_driver;
 
     /// Resolves the requested interval and existing title/debug overrides for both pacing paths.
     u32 SwapInterval(u32 timing) {
@@ -3115,11 +3055,7 @@ public:
     }
 
 private:
-    struct Input {
-        std::vector<u8> data;
-        u64 pts; // us
-        bool end;
-    };
+    using Input = Nx2VideoInputQueue::Input;
     struct Decoded {
         std::optional<Tegra::Host1x::Nx2Picture> picture; // none: an empty end-of-stream frame
         u64 pts;
@@ -3131,7 +3067,6 @@ private:
         u32 height;
         u64 pts;
         bool end;
-        bool after_drop; // decoded frames were dropped just before this one
     };
     struct Fence {
         u32 syncpoint;
@@ -3139,13 +3074,8 @@ private:
     };
 
     static constexpr u32 NoSyncpoint = ~0U;
-    static constexpr size_t MaxQueuedInputs = 8;
     static constexpr size_t MaxDecodedAhead = 2; // decoded frames held while no image is free
     static constexpr u32 HostSyncpoints = 192;   // Tegra::Host1x::SyncpointManager
-    // Movie pacing (see DropOvertakenFrames): a longer gap between acquires is a pause, a longer
-    // lag a jump in the stream; both restart the clock instead of dropping frames.
-    static constexpr s64 PauseGap = 1'000'000;   // us
-    static constexpr s64 MaxCatchUp = 3'000'000; // us
     static constexpr u32 MaxDroppedInARow = 30;
     // A client holding more output images than this queues frames and shows each at its own
     // time (Hyrule Warriors holds all of them): it keeps pace itself, so nothing is dropped.
@@ -3175,6 +3105,10 @@ private:
     }
 
     void CreateDecoderService(HLERequestContext& ctx) {
+        // The graphics supervisor and vi2 share this server with video decoding. A
+        // blocking present must leave a worker free to return pictures and fences.
+        // Start them lazily, once per server, for clients that actually open video.
+        ctx.GetManager()->GetServerManager().StartAdditionalHostThreads("am:video", 2);
         Log(ctx, "create decoder service");
         ReturnRawSession(system, ctx,
                          std::make_shared<INx2VideoSession>(system, m_objects, "nx2:vdecsvc"));
@@ -3222,7 +3156,7 @@ private:
             m_codec = std::move(codec);
             m_width = w[5];
             m_height = w[6];
-            m_clock_offset.reset();
+            m_clock.Reset();
             const auto* process = ctx.GetThread().GetOwnerProcess();
             m_movie_program_id = process ? process->GetProgramId() : 0;
         }
@@ -3274,6 +3208,10 @@ private:
         u32 value;
         {
             std::scoped_lock lk{m_mutex};
+            if (release_fence) {
+                m_clock.Released(HostTimeUs(), Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                                 image, m_frame_interval);
+            }
             m_free.push_back(image);
             m_registered.insert(image);
             if (release_fence) {
@@ -3287,7 +3225,7 @@ private:
                 const char* env_value = std::getenv("EDEN_NX2_VDEC_EOS_RELEASE_NOW");
                 return env_value != nullptr && env_value[0] != '0';
             }();
-            if (release_now && release_fence && m_stream_ended && m_inputs.empty() &&
+            if (release_now && release_fence && m_stream_ended && m_inputs.Empty() &&
                 m_decoded.empty()) {
                 const u32 reached = static_cast<u32>(
                     system.Host1x().GetSyncpointManager().GetGuestSyncpointValue(m_syncpoint));
@@ -3322,6 +3260,7 @@ private:
             std::scoped_lock lk{m_mutex};
             std::erase(m_free, image);
             m_registered.erase(image);
+            m_clock.Unregister(image);
             m_release_fences.erase(image);
         }
         TipcReplyWords(ctx, {});
@@ -3342,9 +3281,16 @@ private:
         }
         {
             std::scoped_lock lk{m_mutex};
-            m_inputs.push_back(std::move(input));
+            const bool accepted = m_inputs.Submit(std::move(input));
+            m_ready->room.store(m_inputs.HasRoom(), std::memory_order_relaxed);
+            if (!accepted) {
+                // nn::codec uses module 111. Failed submissions do not consume an id.
+                constexpr Result busy{ErrorModule::HwOpus, 3603};
+                IPC::ResponseBuilder rb{ctx, 2};
+                rb.PushRaw<u32>(busy.raw);
+                return;
+            }
             m_stream_ended = false;
-            m_ready->room.store(!end && m_inputs.size() < MaxQueuedInputs, std::memory_order_relaxed);
         }
         m_cv.notify_one();
         const u64 id = ++m_submitted;
@@ -3357,10 +3303,10 @@ private:
         Log(ctx, ctx.GetCommand() == 8 ? "flush" : "stop");
         {
             std::scoped_lock lk{m_mutex};
-            m_inputs.clear();
+            m_inputs.Clear();
             m_flush = true;
             m_stream_ended = false;
-            m_clock_offset.reset();
+            m_clock.Reset();
             m_ready->room.store(true, std::memory_order_relaxed);
             // Only Stop: Bananza flushes (8) after its movies end and treats every completed
             // fence as a frame to acquire.
@@ -3377,7 +3323,7 @@ private:
         {
             std::scoped_lock lk{m_mutex};
             CompleteHandedFences();
-            m_clock_offset.reset();
+            m_clock.Reset();
         }
         TipcReplyWords(ctx, {});
     }
@@ -3397,37 +3343,6 @@ private:
             .count();
     }
 
-    // Starts or corrects the movie clock from a frame the client just acquired (m_mutex held).
-    // The clock never runs behind a frame the client already shows, except one handed out right
-    // after a drop: it is early only because of the drop. Clients that queue frames ahead of
-    // showing them (Hyrule Warriors holds all its images) would otherwise pull the clock earlier
-    // with every drop, and the drops feed themselves until about every other frame goes.
-    void AnchorClock(u64 pts, bool after_drop) {
-        const s64 now = HostTimeUs();
-        const s64 offset = now - static_cast<s64>(pts);
-        if (!m_clock_offset || now - m_last_acquire > PauseGap || pts < m_last_acquired_pts ||
-            (offset < *m_clock_offset && !after_drop) ||
-            offset - *m_clock_offset > MaxCatchUp) {
-            m_clock_offset = offset;
-        }
-        m_last_acquire = now;
-        m_last_acquired_pts = pts;
-    }
-
-    // The pts the movie's audio has reached, if the client shows frames yet (m_mutex held).
-    std::optional<u64> DuePts() {
-        if (!m_clock_offset) {
-            return std::nullopt;
-        }
-        const s64 now = HostTimeUs();
-        const s64 due = now - *m_clock_offset;
-        // Nothing acquired for a while: paused; the next acquire restarts the clock.
-        if (due < 0 || now - m_last_acquire > PauseGap) {
-            return std::nullopt;
-        }
-        return static_cast<u64>(due);
-    }
-
     // Games such as Ocarina of Time show one decoded frame per frame they draw and never skip
     // one, while the movie's audio plays in real time: below the movie's frame rate the picture
     // falls further behind the sound. Drop decoded frames a later frame has already overtaken
@@ -3437,10 +3352,10 @@ private:
         if (!PacingEnabled() || m_decoded.empty()) {
             return false;
         }
-        const auto due = DuePts();
+        const auto due = m_clock.Due(HostTimeUs(), system.CoreTiming().LastResumeTick());
         // A frame before the last one the client took: the movie looped or jumped back. The
         // clock restarts when the client takes it; until then every frame would look late.
-        if (!due || m_decoded.front().pts < m_last_acquired_pts ||
+        if (!due || m_decoded.front().pts < m_clock.LastPts() ||
             ClientHeldImages() > MaxHeldForPacing) {
             m_dropped_in_a_row = 0;
             return false;
@@ -3456,8 +3371,9 @@ private:
             ++m_dropped_in_a_row;
         }
         const Decoded& front = m_decoded.front();
-        return m_decoded.size() == 1 && !m_inputs.empty() && !front.end &&
-               m_dropped_in_a_row < MaxDroppedInARow && front.pts + m_frame_interval < *due;
+        return m_decoded.size() == 1 && !m_inputs.Empty() && !front.end &&
+               m_dropped_in_a_row < MaxDroppedInARow && front.pts < *due &&
+               m_frame_interval < *due - front.pts;
     }
 
     // Output images the client has acquired and not given back yet (m_mutex held).
@@ -3488,7 +3404,10 @@ private:
             if (!m_outputs.empty()) {
                 output = m_outputs.front();
                 m_outputs.pop_front();
-                AnchorClock(output->pts, output->after_drop);
+                const u64 interval = m_last_decoded_pts > output->pts ? m_frame_interval : 0;
+                m_clock.Acquired(HostTimeUs(), output->pts, system.CoreTiming().LastResumeTick(),
+                                 Core::g_nx2_present_count.load(std::memory_order_relaxed),
+                                 output->image, interval);
             }
         }
         if (!output) {
@@ -3515,7 +3434,7 @@ private:
         while (true) {
             m_cv.wait(lk, [&] {
                 return m_quit || m_flush || (!m_decoded.empty() && !m_free.empty()) ||
-                       (!m_inputs.empty() && m_decoded.size() < MaxDecodedAhead);
+                       (!m_inputs.Empty() && m_decoded.size() < MaxDecodedAhead);
             });
             if (m_quit) {
                 return;
@@ -3524,6 +3443,7 @@ private:
                 m_flush = false;
                 m_decoded.clear();
                 m_last_decoded_pts = 0;
+                m_frame_interval = 16'667;
                 m_dropped_in_a_row = 0;
                 if (MkwMovieActivity::IsLargeMovie(m_movie_program_id, m_width)) {
                     m_objects->mkw_movie_activity.Reset();
@@ -3536,7 +3456,6 @@ private:
                 continue;
             }
             if (!m_decoded.empty() && !m_free.empty() && !DropOvertakenFrames()) {
-                const bool after_drop = m_dropped_in_a_row > 0;
                 m_dropped_in_a_row = 0;
                 Decoded frame = std::move(m_decoded.front());
                 m_decoded.pop_front();
@@ -3558,10 +3477,12 @@ private:
                     MkwMovieActivity::IsLargeMovie(m_movie_program_id, frame.picture->width)) {
                     m_objects->mkw_movie_activity.RecordFrame(std::chrono::steady_clock::now());
                 }
-                m_outputs.push_back({image, width, height, frame.pts, frame.end, after_drop});
-                if (frame.end) {
-                    m_stream_ended = true;
-                    m_ready->room.store(false, std::memory_order_relaxed);
+                m_outputs.push_back({image, width, height, frame.pts, frame.end});
+                if (frame.end && !m_flush) {
+                    m_inputs.EndDelivered();
+                    m_stream_ended = m_inputs.Empty();
+                    m_ready->room.store(!m_stream_ended && m_inputs.HasRoom(),
+                                        std::memory_order_relaxed);
                 }
                 system.Host1x().GetSyncpointManager().IncrementGuest(m_syncpoint);
                 ++m_frames_out;
@@ -3575,11 +3496,8 @@ private:
                 }
                 continue;
             }
-            Input input = std::move(m_inputs.front());
-            m_inputs.pop_front();
-            if (!m_stream_ended) {
-                m_ready->room.store(m_inputs.size() < MaxQueuedInputs, std::memory_order_relaxed);
-            }
+            Input input = m_inputs.Pop();
+            m_ready->room.store(!m_stream_ended && m_inputs.HasRoom(), std::memory_order_relaxed);
             std::string codec = m_codec;
             if (codec.empty() && Tegra::Host1x::IsH264Stream(input.data)) {
                 codec = "video/avc";
@@ -3607,6 +3525,7 @@ private:
                 const u64 pts = picture.pts;
                 if (pts > m_last_decoded_pts && pts - m_last_decoded_pts <= 100'000) {
                     m_frame_interval = pts - m_last_decoded_pts;
+                    m_clock.SetInterval(m_last_decoded_pts, m_frame_interval);
                 }
                 m_last_decoded_pts = pts;
                 m_decoded.push_back({std::move(picture), pts, false});
@@ -3614,7 +3533,7 @@ private:
             if (input.end) {
                 // The client stops at the frame marked end of stream; give it one even when the
                 // last input held no picture.
-                if (m_decoded.empty()) {
+                if (m_decoded.empty() || m_decoded.back().end) {
                     m_decoded.push_back({std::nullopt, input.pts, true});
                 } else {
                     m_decoded.back().end = true;
@@ -3754,13 +3673,11 @@ private:
     u32 m_handed{}; ///< Output images handed out (registered or released) so far
     u64 m_frames_out{};
     u64 m_frames_dropped{};
-    std::optional<s64> m_clock_offset; ///< Host time minus pts (us) of the frames the client shows
-    s64 m_last_acquire{};              ///< Host time (us) of the client's last acquire
-    u64 m_last_acquired_pts{};
+    Nx2MovieClock m_clock;
     u64 m_frame_interval{16667}; ///< us, from consecutive decoded frames
     u64 m_last_decoded_pts{};
     u32 m_dropped_in_a_row{};
-    std::deque<Input> m_inputs;
+    Nx2VideoInputQueue m_inputs;
     std::deque<Decoded> m_decoded;     ///< Waiting for a free output image
     std::deque<u32> m_free;            ///< Output images, in the order the client acquires them
     std::map<u32, Fence> m_release_fences;
